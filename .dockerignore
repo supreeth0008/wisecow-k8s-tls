@@ -1,0 +1,15 @@
+# Only wisecow.sh is needed to build the image.
+.git
+.github
+k8s
+hack
+scripts
+docs
+README.md
+*.md
+LICENSE
+.gitignore
+.dockerignore
+**/__pycache__
+**/*.pyc
+.venv

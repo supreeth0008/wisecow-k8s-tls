@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated reports and local clusters
+reports/
+*.out
+.kube/
+kind-*.kubeconfig
+
+# Local secrets / env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+!scripts/sample_data/*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
