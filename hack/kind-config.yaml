@@ -1,0 +1,25 @@
+# Local cluster used by CI and by anyone reproducing the deployment.
+#
+#   kind create cluster --name wisecow --config hack/kind-config.yaml
+#
+# The node image is pinned so CI is reproducible. 80/443 are published on the
+# host so the ingress controller is reachable at https://localhost and
+# https://wisecow.local (see README).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+    extraPortMappings:
+      - containerPort: 80
+        hostPort: 80
+        protocol: TCP
+      - containerPort: 443
+        hostPort: 443
+        protocol: TCP
