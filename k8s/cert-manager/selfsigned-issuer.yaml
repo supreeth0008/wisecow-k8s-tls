@@ -1,0 +1,38 @@
+# A self-signed CA chain that works on any cluster without public DNS or ACME
+# reachability (kind, minikube, air-gapped labs). One short-lived root, then a CA
+# issuer that signs the Ingress certificate.
+#
+# For a real public deployment, replace this file with a Let's Encrypt ClusterIssuer
+# and point the Ingress annotation at it. Nothing else changes.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: wisecow-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wisecow-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: wisecow-ca
+  secretName: wisecow-ca-key-pair
+  duration: 8760h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: wisecow-selfsigned
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: wisecow-ca-issuer
+spec:
+  ca:
+    secretName: wisecow-ca-key-pair
