@@ -1,0 +1,306 @@
+name: build-push-deploy
+
+# (a) every push/PR builds the image and smoke-tests the container;
+# (b) every push to main pushes a commit-SHA image to GHCR;
+# (c) every push to main then deploys that exact image to a real kind cluster,
+#     issues a TLS certificate with cert-manager and verifies HTTPS end to end.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  KIND_VERSION: v0.33.0
+  CERT_MANAGER_VERSION: v1.21.3
+  INGRESS_NGINX_VERSION: controller-v1.15.1
+
+jobs:
+  build:
+    name: Build, smoke-test and push image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Compute image name and immutable tag
+        id: meta
+        run: |
+          set -euo pipefail
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/${owner}/wisecow"
+          tag="${GITHUB_SHA::12}"
+          {
+            echo "image=${image}"
+            echo "tag=${tag}"
+            echo "tags<<TAGS"
+            echo "${image}:${tag}"
+            echo "${image}:latest"
+            echo "TAGS"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Image under test: \`${image}:${tag}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: local/wisecow:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Smoke-test the built container over HTTP
+        run: bash hack/smoke-test.sh local/wisecow:smoke 4499
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push image
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          image="${{ steps.meta.outputs.image }}"
+          tag="${{ steps.meta.outputs.tag }}"
+          docker tag local/wisecow:smoke "${image}:${tag}"
+          docker tag local/wisecow:smoke "${image}:latest"
+          docker push "${image}:${tag}"
+          docker push "${image}:latest"
+          {
+            echo "### Image pushed"
+            echo '```'
+            docker image inspect "${image}:${tag}" --format '{{join .RepoDigests "\n"}}'
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  deploy:
+    name: Deploy to kind and verify HTTPS
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install kind
+        run: |
+          set -euo pipefail
+          curl -fsSLo /tmp/kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+          echo "== tool versions =="
+          docker --version
+          kind version
+          kubectl version --client
+          python3 --version
+          openssl version
+
+      - name: Create kind cluster (ports 80/443 published)
+        run: |
+          set -euo pipefail
+          kind create cluster --name wisecow --config hack/kind-config.yaml --wait 180s
+          kubectl cluster-info
+          kubectl get nodes -o wide
+
+      - name: Pull built image and load it into the cluster
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker pull "${IMAGE}:${TAG}"
+          kind load docker-image "${IMAGE}:${TAG}" --name wisecow
+          docker image inspect "${IMAGE}:${TAG}" --format 'loaded image id: {{.Id}}'
+
+      - name: Apply application manifests
+        run: |
+          set -euo pipefail
+          sed -E -i "s|ghcr\.io/[a-z0-9._-]+/wisecow:latest|${IMAGE}:${TAG}|" k8s/deployment.yaml
+          grep -n 'image:' k8s/deployment.yaml
+          kubectl apply --dry-run=client -f k8s/namespace.yaml
+          kubectl apply --dry-run=client -f k8s/deployment.yaml -f k8s/service.yaml
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/deployment.yaml -f k8s/service.yaml
+          kubectl -n wisecow rollout status deployment/wisecow --timeout=180s
+          kubectl -n wisecow get pods -o wide
+          kubectl -n wisecow get svc wisecow
+
+      - name: Install ingress-nginx (kind provider)
+        run: |
+          set -euo pipefail
+          kubectl apply -f "https://raw.githubusercontent.com/kubernetes/ingress-nginx/${INGRESS_NGINX_VERSION}/deploy/static/provider/kind/deploy.yaml"
+          kubectl -n ingress-nginx wait --for=condition=Available deployment --all --timeout=420s
+          kubectl -n ingress-nginx get pods
+          kubectl -n ingress-nginx get jobs
+
+      - name: Install cert-manager
+        run: |
+          set -euo pipefail
+          kubectl apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
+          kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=480s
+          kubectl -n cert-manager get pods
+
+      - name: Bootstrap the self-signed CA (ClusterIssuers)
+        run: |
+          set -euo pipefail
+          kubectl apply -f k8s/cert-manager/selfsigned-issuer.yaml
+          kubectl wait --for=condition=Ready certificate/wisecow-ca -n cert-manager --timeout=180s
+          kubectl get clusterissuer
+          kubectl -n cert-manager get secret wisecow-ca-key-pair
+
+      - name: Apply the TLS Ingress
+        run: |
+          set -euo pipefail
+          applied=0
+          for attempt in $(seq 1 12); do
+            if kubectl apply -f k8s/ingress.yaml; then applied=1; break; fi
+            echo "apply attempt ${attempt} failed, retrying in 5s"
+            sleep 5
+          done
+          test "${applied}" = "1" || { echo "::error::could not apply the Ingress"; exit 1; }
+          for attempt in $(seq 1 30); do
+            if kubectl -n wisecow get certificate wisecow-tls >/dev/null 2>&1; then break; fi
+            echo "waiting for cert-manager to create certificate/wisecow-tls (${attempt})"
+            sleep 2
+          done
+          kubectl -n wisecow wait --for=condition=Ready certificate/wisecow-tls --timeout=300s
+          kubectl -n wisecow get certificate wisecow-tls
+          kubectl -n wisecow get secret wisecow-tls
+
+      - name: Verify HTTPS end to end
+        run: |
+          set -euo pipefail
+          {
+          echo "== resolving wisecow.local to the cluster =="
+          echo "127.0.0.1 wisecow.local" | sudo tee -a /etc/hosts
+          getent hosts wisecow.local
+
+          echo "== CA certificate issued by cert-manager =="
+          kubectl -n cert-manager get secret wisecow-ca-key-pair -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/wisecow-ca.crt
+          openssl x509 -in /tmp/wisecow-ca.crt -noout -subject -issuer -dates
+
+          echo "== certificate attached to the ingress =="
+          kubectl -n wisecow describe certificate wisecow-tls
+
+          echo "== waiting until the ingress serves the issued certificate =="
+          # The controller answers TLS with its own default certificate until it
+          # has loaded the secret cert-manager just issued, so accept a request
+          # only when it verifies against the CA we generated for the cluster.
+          verified=0
+          for attempt in $(seq 1 45); do
+            if curl -sf --cacert /tmp/wisecow-ca.crt --max-time 5 -o /tmp/wisecow-body.html https://wisecow.local/; then
+              verified=1
+              echo "verified against the cluster CA on attempt ${attempt}"
+              break
+            fi
+            echo "attempt ${attempt}: issued certificate not served yet"
+            sleep 2
+          done
+          test "${verified}" = "1" || { echo "::error::the ingress never served the cert-manager certificate"; exit 1; }
+
+          echo "== GET https://wisecow.local/ without -k, so the chain must verify =="
+          curl -sS --cacert /tmp/wisecow-ca.crt https://wisecow.local/ -o /tmp/wisecow-body.html \
+            -w "http_code=%{http_code} ssl_verify_result=%{ssl_verify_result} time_total=%{time_total}s\n"
+          cat /tmp/wisecow-body.html
+          grep -qi '<pre>' /tmp/wisecow-body.html
+
+          echo "== TLS handshake, chain checked against the cluster CA =="
+          if openssl s_client -connect 127.0.0.1:443 -servername wisecow.local \
+               -CAfile /tmp/wisecow-ca.crt -verify_return_error -showcerts </dev/null \
+               > /tmp/sclient.log 2>&1; then
+            grep -E "subject=|issuer=|Verify return code|Protocol|Cipher" /tmp/sclient.log || true
+          else
+            echo "::error::openssl s_client could not verify the chain"
+            cat /tmp/sclient.log
+            exit 1
+          fi
+          awk '/BEGIN CERTIFICATE/{n++} n==1{print} /END CERTIFICATE/{if(n==1) exit}' /tmp/sclient.log > /tmp/served.crt
+          if [ -s /tmp/served.crt ]; then
+            echo "== certificate the ingress presents =="
+            openssl x509 -in /tmp/served.crt -noout -subject -issuer -dates -ext subjectAltName
+          fi
+
+          echo "== plain HTTP is redirected to HTTPS =="
+          curl -sS -o /dev/null -w "http_code=%{http_code} redirect=%{redirect_url}\n" http://wisecow.local/
+          } 2>&1 | tee /tmp/evidence.txt
+
+      - name: "Problem 2 #4 - health checker against the deployed HTTPS URL"
+        run: |
+          set -euo pipefail
+          python3 scripts/health_checker.py \
+            --url https://wisecow.local/ \
+            --cacert /tmp/wisecow-ca.crt \
+            --timeout 15 \
+            --count 3 \
+            --interval 2 | tee -a /tmp/evidence.txt
+
+      - name: "Problem 2 #3 - log analyzer on the real ingress access log"
+        run: |
+          set -euo pipefail
+          kubectl -n ingress-nginx logs deployment/ingress-nginx-controller --tail=200 > /tmp/ingress-access.log || true
+          grep -E '"(GET|HEAD|POST) [^"]*" [0-9]{3} ' /tmp/ingress-access.log > /tmp/ingress-access-filtered.log || true
+          echo "== raw ingress access lines =="
+          tail -5 /tmp/ingress-access-filtered.log || true
+          if [ -s /tmp/ingress-access-filtered.log ]; then
+            echo "== analyzer on the deployed cluster's own access log =="
+            python3 scripts/analyze_logs.py /tmp/ingress-access-filtered.log --top 5 | tee -a /tmp/evidence.txt
+          else
+            echo "::warning::ingress-nginx produced no access-log lines to analyse"
+          fi
+          echo "== analyzer on the bundled sample log =="
+          python3 scripts/analyze_logs.py scripts/sample_data/nginx_access.log --top 5 | tee -a /tmp/evidence.txt
+
+      - name: Collect cluster state as evidence
+        if: always()
+        run: |
+          {
+            echo "== nodes =="
+            kubectl get nodes -o wide
+            echo "== workloads =="
+            kubectl -n wisecow get deploy,pod,svc,ingress,certificate,secret -o wide
+            echo "== ingress =="
+            kubectl -n wisecow describe ingress wisecow
+            echo "== certificate =="
+            kubectl -n wisecow describe certificate wisecow-tls
+            echo "== cert-manager =="
+            kubectl get clusterissuer
+            echo "== app logs =="
+            kubectl -n wisecow logs deployment/wisecow --tail=30
+            echo "== rollouts =="
+            kubectl -n wisecow rollout history deployment/wisecow
+          } 2>&1 | tee -a /tmp/evidence.txt
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-evidence
+          path: /tmp/evidence.txt
+          if-no-files-found: warn
