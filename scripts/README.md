@@ -1,7 +1,7 @@
 # Operations scripts
 
-Two Python 3 utilities written for the second part of the task. Standard library
-only, `--help` on both, and exit codes that work in cron or CI.
+I wrote both utilities for the second part of the task in Python 3, standard
+library only. `--help` on both, and exit codes that work in cron or CI.
 
 | Script | Purpose | Exit codes |
 | --- | --- | --- |

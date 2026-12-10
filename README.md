@@ -1,10 +1,10 @@
 # wisecow on Kubernetes with TLS
 
 Wisecow is a small bash web server: it pipes `fortune` through `cowsay` and serves
-the result over a netcat listener on port 4499. This repository containersises it,
-deploys it to Kubernetes, serves it over HTTPS through an Ingress, and does the
-build, push and deployment in GitHub Actions. It also contains the two operations
-scripts from the second part of the task.
+the result over a netcat listener on port 4499. I containerised it, deployed it to
+Kubernetes, put HTTPS in front of it through an Ingress, and moved the build, the
+push and the deployment into GitHub Actions. The repository also holds the two
+operations scripts from the second part of the task.
 
 ## Repository layout
 
@@ -51,8 +51,8 @@ flowchart LR
   deploy -->|"openssl s_client, curl"| ing
 ```
 
-The certificate terminates at the Ingress and the pod keeps speaking plain HTTP
-inside the cluster, which is the usual Kubernetes arrangement.
+I terminate TLS at the Ingress and keep the pod on plain HTTP inside the cluster,
+which is the usual Kubernetes arrangement.
 
 ## How the brief maps to this repository
 
@@ -80,11 +80,11 @@ The response is an HTML page with the cow in a `<pre>` block. `docker inspect
 -f '{{.State.Health.Status}}'` reports `healthy` once the image's own HEALTHCHECK
 has run.
 
-The image installs `cowsay`, `fortune-mod` and `fortunes-min`. That last package
-matters: Debian ships the fortune database as a *recommended* package, so with
-`--no-install-recommends` and no `fortunes-min`, `fortune` prints nothing, `cowsay`
-is then called with no argument, and cowsay reads its message from stdin, which
-never arrives. The container listens on 4499 but never answers. The Dockerfile now
+I install `cowsay`, `fortune-mod` and `fortunes-min` in the image. That last
+package matters: Debian ships the fortune database as a *recommended* package, so
+with `--no-install-recommends` and no `fortunes-min`, `fortune` prints nothing,
+`cowsay` is then called with no argument, and cowsay reads its message from stdin,
+which never arrives. The container listens on 4499 but never answers. The Dockerfile now
 installs the data and asserts at build time that `fortune` produces a quote.
 
 ## Deploying it
@@ -155,10 +155,11 @@ Two things are environment specific:
 
 ### Why a self-signed CA in CI
 
-The CI cluster has no public hostname and no inbound route from the internet, so
-an ACME HTTP-01 challenge cannot complete. `k8s/cert-manager/selfsigned-issuer.yaml`
-creates a root certificate and a CA ClusterIssuer, and the Ingress asks that issuer
-for its certificate through the normal `cert-manager.io/cluster-issuer` annotation.
+I use a self-signed CA in CI because the CI cluster has no public hostname and no
+inbound route from the internet, so an ACME HTTP-01 challenge cannot complete.
+`k8s/cert-manager/selfsigned-issuer.yaml` creates a root certificate and a CA
+ClusterIssuer, and the Ingress asks that issuer for its certificate through the
+normal `cert-manager.io/cluster-issuer` annotation.
 It is real cert-manager issuance, not a hand-made secret, so switching to Let's
 Encrypt is a one-line change to the annotation.
 
@@ -181,12 +182,12 @@ issued certificate, and then verifies the app over HTTPS: `openssl s_client` wit
 and the certificate details. It finishes by running both scripts against the live
 endpoint and uploading the collected output as the `deployment-evidence` artifact.
 
-Deploying the commit-SHA tag matters: the cluster runs exactly the image the
+I deploy the commit-SHA tag on purpose: the cluster runs exactly the image the
 pipeline built, not whatever `latest` happens to point at.
 
 ## The two scripts
 
-Both are Python 3 with no dependencies beyond the standard library.
+I wrote both in Python 3 with no dependencies beyond the standard library.
 
 ### Log analyzer
 
@@ -267,9 +268,12 @@ Checked 1 endpoint(s) x 3 round(s): 1 up, 0 down in the final round -> HEALTHY
 ## Evidence
 
 Run [47908486797](https://github.com/supreeth0008/wisecow-k8s-tls/actions/runs/47908486797)
-on commit `fb19f23` passes both jobs. The `deploy` job starts from an empty kind
-node, so everything quoted below was produced by that run, and the job uploads its
-transcript as the `deployment-evidence` artifact.
+passed both jobs, and the two runs after it on `main` are green as well. Its commit
+was later replaced when I finished the documentation, so the link points at the run
+rather than at a commit still in the log; the job itself has not changed since. The
+`deploy` job starts from an empty kind node, so everything quoted below was produced
+by that run, and the job uploads its transcript as the `deployment-evidence`
+artifact.
 
 Cluster state at the end of the run:
 
